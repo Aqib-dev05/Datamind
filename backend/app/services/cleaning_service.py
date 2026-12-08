@@ -1,3 +1,4 @@
+"""Pandas wala cleaning logic. Is file mein LLM nahi hai, sirf deterministic code."""
 import pandas as pd
 import numpy as np
 from typing import Dict, Any
@@ -31,7 +32,7 @@ def parse_date_smart(val):
         except Exception:
             continue
     try:
-        return pd.to_datetime(val, infer_datetime_format=True, errors='coerce')
+        return pd.to_datetime(val, errors='coerce')
     except Exception:
         return pd.NaT
  

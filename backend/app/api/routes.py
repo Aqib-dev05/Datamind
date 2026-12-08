@@ -1,43 +1,45 @@
-from fastapi import FastAPI, UploadFile, File, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
-from models.schemas import UserAnswers
-from utils.file_handler import validate_file, generate_file_id, save_upload, load_dataframe, save_output
-from utils.data_analyzer import analyze_dataframe, get_preview
-from services.gemini_service import generate_questions, generate_summary
-from services.excel_service import process_dataframe
+"""API endpoints. Frontend ke saath contract wohi hai jo pehle tha."""
 import os
-import json
- 
-app = FastAPI(title="Excel AI Analyzer")
- 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://localhost:3000"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+
+from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi.responses import FileResponse
+
+from app.config import UPLOAD_DIR
+from app.schemas import UserAnswers
+from app.services.cleaning_service import process_dataframe
+from app.services.question_service import generate_questions
+from app.services.summary_service import generate_summary
+from app.utils.data_analyzer import analyze_dataframe, get_preview
+from app.utils.file_handler import (
+    generate_file_id,
+    validate_file_id,
+    load_dataframe,
+    save_output,
+    save_upload,
+    validate_file,
 )
- 
-# In-memory store for questions per file_id
-questions_store = {}
- 
- 
-@app.get("/")
+
+router = APIRouter()
+
+# file_id -> questions (in-memory; server restart pe khali ho jata hai)
+questions_store: dict[str, list] = {}
+
+
+@router.get("/")
 def root():
-    return {"message": "Excel AI Analyzer API is running"}
- 
- 
-@app.post("/upload")
+    return {"message": "DataMind AI API is running"}
+
+
+@router.post("/upload")
 async def upload_file(file: UploadFile = File(...)):
     ext = validate_file(file)
     file_id = generate_file_id()
     await save_upload(file, file_id, ext)
     df, _ = load_dataframe(file_id)
- 
+
     analysis = analyze_dataframe(df)
     preview = get_preview(df, rows=5)
- 
+
     column_info = [
         {
             "name": col["name"],
@@ -49,7 +51,7 @@ async def upload_file(file: UploadFile = File(...)):
         }
         for col in analysis["columns"]
     ]
- 
+
     return {
         "file_id": file_id,
         "filename": file.filename,
@@ -60,31 +62,29 @@ async def upload_file(file: UploadFile = File(...)):
         "preview": preview,
         "column_info": column_info,
     }
- 
- 
-@app.get("/questions/{file_id}")
+
+
+@router.get("/questions/{file_id}")
 async def get_questions(file_id: str):
     df, _ = load_dataframe(file_id)
     analysis = analyze_dataframe(df)
-    questions = generate_questions(analysis)
- 
-    # Store questions for this file_id so /process can use column info
+    questions = await generate_questions(analysis)  # LangChain chain (service ke andar)
+
+    # /process ko column mapping chahiye, isliye yaad rakh lo
     questions_store[file_id] = questions
- 
+
     return {"file_id": file_id, "questions": questions}
- 
- 
-@app.post("/process")
+
+
+@router.post("/process")
 async def process_file(body: UserAnswers):
     df, _ = load_dataframe(body.file_id)
- 
-    # Get stored questions for column mapping
     questions = questions_store.get(body.file_id, [])
- 
+
     cleaned_df, stats = process_dataframe(df, body.answers, questions)
-    output_path = save_output(cleaned_df, body.file_id, body.output_format)
-    summary = generate_summary(stats)
- 
+    save_output(cleaned_df, body.file_id, body.output_format)
+    summary = await generate_summary(stats)  # LangChain chain
+
     return {
         "success": True,
         "message": "File processed successfully",
@@ -92,16 +92,20 @@ async def process_file(body: UserAnswers):
         "summary": summary,
         "stats": stats,
     }
- 
- 
-@app.get("/download/{file_id}/{fmt}")
+
+
+@router.get("/download/{file_id}/{fmt}")
 async def download_file(file_id: str, fmt: str):
     if fmt not in {"csv", "xlsx"}:
         raise HTTPException(status_code=400, detail="Invalid format")
     ext = ".csv" if fmt == "csv" else ".xlsx"
-    from config import UPLOAD_DIR
+    file_id = validate_file_id(file_id)
     path = os.path.join(UPLOAD_DIR, f"{file_id}_output{ext}")
     if not os.path.exists(path):
         raise HTTPException(status_code=404, detail="File not found")
-    media_type = "text/csv" if fmt == "csv" else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    media_type = (
+        "text/csv"
+        if fmt == "csv"
+        else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    )
     return FileResponse(path, media_type=media_type, filename=f"cleaned_data{ext}")
